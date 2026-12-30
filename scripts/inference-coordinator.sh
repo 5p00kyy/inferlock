@@ -28,6 +28,17 @@ with_gpu_lock() {
   fi
 }
 
+require_gpu_lock_held() {
+  if ! : 2>/dev/null >>"$INFERENCE_GPU_LOCK"; then
+    echo "refusing $ACTION: cannot open GPU lock $INFERENCE_GPU_LOCK" >&2
+    exit 1
+  fi
+  if flock -n "$INFERENCE_GPU_LOCK" true 2>/dev/null; then
+    echo "refusing $ACTION: GPU lock $INFERENCE_GPU_LOCK is not held; use prepare-vllm or prepare-llama, or call from a holder of the lock" >&2
+    exit 1
+  fi
+}
+
 unload_llama() {
   if [[ -n "$LLAMA_UNLOAD_CMD" ]]; then
     bash -c "$LLAMA_UNLOAD_CMD"
@@ -107,9 +118,11 @@ case "$ACTION" in
     with_gpu_lock prepare-llama-unlocked
     ;;
   prepare-vllm-unlocked)
+    require_gpu_lock_held
     unload_llama
     ;;
   prepare-llama-unlocked)
+    require_gpu_lock_held
     stop_vllm
     ;;
   status)
