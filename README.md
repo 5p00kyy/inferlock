@@ -40,8 +40,8 @@ Example layout:
 
 - Public llama endpoint: `0.0.0.0:8080`, served by `llama-safe-proxy.py`.
 - Real llama.cpp router: `127.0.0.1:8082`, not exposed directly.
-- Public vLLM switch router: `0.0.0.0:8091`.
-- Real vLLM backend: `127.0.0.1:8090`, started/stopped by the switch router.
+- vLLM switch router: `0.0.0.0:8091` (not included in this repo). Write your own router; `examples/vllm/` has lock helpers and a start-wrapper sketch for it.
+- Real vLLM backend: `127.0.0.1:8090`, started/stopped by the router you write.
 - Shared lock: `/run/inference-gpu.lock`.
 
 Direct access to the private backend ports bypasses coordination. Keep those loopback-only.
