@@ -196,6 +196,73 @@ def test_prepare_vllm_lock_timeout_fails_instead_of_blocking_forever(tmp_path):
     assert elapsed < 2
 
 
+def _run_unlocked(env, action):
+    return subprocess.run(
+        [str(SCRIPT), action],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+
+
+def test_unlocked_prepare_vllm_refuses_when_lock_is_free(tmp_path):
+    marker = tmp_path / "unload-ran"
+    env = dict(
+        os.environ,
+        INFERENCE_GPU_LOCK_HELD="1",
+        INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+        LLAMA_UNLOAD_CMD=f"touch {marker}",
+    )
+
+    result = _run_unlocked(env, "prepare-vllm-unlocked")
+
+    assert result.returncode != 0
+    assert "lock" in (result.stdout + result.stderr).lower()
+    assert not marker.exists()
+
+
+def test_unlocked_prepare_llama_refuses_when_lock_is_free(tmp_path):
+    marker = tmp_path / "stop-ran"
+    stop_script = tmp_path / "stop-vllm.sh"
+    stop_script.write_text(f"#!/usr/bin/env bash\ntouch {marker}\n", encoding="utf-8")
+    stop_script.chmod(0o755)
+    env = dict(
+        os.environ,
+        INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+        VLLM_STOP=str(stop_script),
+        VLLM_BACKEND="http://127.0.0.1:9",
+        VLLM_STOP_TIMEOUT="2",
+    )
+
+    result = _run_unlocked(env, "prepare-llama-unlocked")
+
+    assert result.returncode != 0
+    assert "lock" in (result.stdout + result.stderr).lower()
+    assert not marker.exists()
+
+
+def test_unlocked_prepare_vllm_runs_when_lock_is_held_by_another_process(tmp_path):
+    marker = tmp_path / "unload-ran"
+    lock_path = tmp_path / "gpu.lock"
+    holder = open(lock_path, "w")
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        env = dict(
+            os.environ,
+            INFERENCE_GPU_LOCK=str(lock_path),
+            LLAMA_UNLOAD_CMD=f"touch {marker}",
+        )
+        result = _run_unlocked(env, "prepare-vllm-unlocked")
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        holder.close()
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert marker.exists()
+
+
 def test_prepare_llama_reports_vllm_stop_script_failure_immediately(tmp_path):
     stop_script = tmp_path / "stop-vllm.sh"
     stop_script.write_text("#!/usr/bin/env bash\nexit 7\n", encoding="utf-8")
