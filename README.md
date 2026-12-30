@@ -104,7 +104,7 @@ If a caller already holds the lock and needs to call the coordinator recursively
 
 Streaming responses are the easy place to get this wrong. The proxy/router must not release the GPU lock when it returns a `StreamingResponse`; it must release the lock only after the upstream stream is closed or cancelled.
 
-Both included examples follow that rule.
+Only the llama.cpp proxy example follows that rule today. The vLLM snippet shows acquiring and releasing the lock only; whoever adapts it must call finish_vllm_request once the upstream response or stream has closed or been cancelled, after every before_vllm_request that returns the lock, and never after one that raises, because that path has already released it.
 
 ## Testing
 
