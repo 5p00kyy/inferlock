@@ -4,7 +4,7 @@ Use this before changing repository visibility.
 
 ## Must be true
 
-- [ ] Repository name and README title match the public name.
+- [x] Repository name and README title match the public name.
 - [ ] License is intentional.
 - [ ] `SECURITY.md` is present and clear that the lock is not a sandbox.
 - [ ] No live hostnames, private IPs beyond documentation examples, API keys, tokens, or personal paths appear in tracked files.
@@ -19,6 +19,7 @@ Use this before changing repository visibility.
 
 - [ ] Add a minimal architecture diagram.
 - [ ] Add one end-to-end fake-engine demo script.
-- [ ] Add an install section using `/opt/inferlock` or another neutral path.
+- [x] Add an install section using `/opt/inferlock` or another neutral path.
 - [ ] Add a sample config file if the shell/env contract grows.
-- [ ] Add stream-cancellation and prepare-failure tests beyond the current happy path.
+- [x] Add prepare-failure tests beyond the current happy path.
+- [ ] Add a stream-cancellation test beyond the current happy path.
