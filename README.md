@@ -69,10 +69,11 @@ export LLAMA_API_KEY_FILE=/run/secrets/llama-api-key
 export VLLM_STOP=/opt/vllm/stop.sh
 export INFERENCE_GPU_LOCK=/run/inference-gpu.lock
 export INFERENCE_GPU_LOCK_TIMEOUT=300
-export INFERENCE_GPU_LOCK_RETRY_SECONDS=0.1
+export LLAMA_UNLOAD_TIMEOUT=180
+export VLLM_STOP_TIMEOUT=120
 ```
 
-`INFERENCE_GPU_LOCK_TIMEOUT` bounds lock waits so callers fail instead of hanging forever. `INFERENCE_GPU_LOCK_RETRY_SECONDS` controls the Python proxy/router retry interval.
+`INFERENCE_GPU_LOCK_TIMEOUT` bounds lock waits so callers fail instead of hanging forever. `LLAMA_UNLOAD_TIMEOUT` bounds waiting for llama.cpp models to unload. `VLLM_STOP_TIMEOUT` bounds waiting for the vLLM backend to stop.
 
 `LLAMA_API_KEY` is also accepted, but a file is preferred. Do not hard-code secrets in scripts or units.
 
@@ -83,6 +84,17 @@ export LLAMA_UNLOAD_CMD='systemctl stop some-llama-service'
 ```
 
 Configured shell commands are trusted operator configuration. Do not pass untrusted user input into them.
+
+For the proxy and vLLM helpers only:
+
+```bash
+export INFERENCE_GPU_LOCK_RETRY_SECONDS=0.1
+export LLAMA_PROXY_BACKEND=http://127.0.0.1:8082
+export PREPARE_LLAMA_TIMEOUT=180
+export INFERENCE_COORDINATOR=/opt/inferlock/scripts/inference-coordinator.sh
+```
+
+`INFERENCE_GPU_LOCK_RETRY_SECONDS` controls the Python proxy/router retry interval. `LLAMA_PROXY_BACKEND` is the llama.cpp router the proxy fronts. `PREPARE_LLAMA_TIMEOUT` bounds the proxy wait for `prepare-llama`. `INFERENCE_COORDINATOR` is the coordinator script the proxy and vLLM helpers call.
 
 ## Coordinator commands
 
