@@ -120,6 +120,48 @@ def test_safe_reads_do_not_need_gpu():
 
 
 
+def backend_down_handler(request):
+    raise httpx.ConnectError("connection refused", request=request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["health", "v1/models"])
+async def test_forwarded_read_with_backend_down_returns_502(proxy_env, path):
+    await proxy_module.client.aclose()
+    proxy_module.client = httpx.AsyncClient(transport=MockTransport(backend_down_handler), timeout=None)
+
+    async with httpx.AsyncClient(transport=ASGITransport(app=proxy_module.app, raise_app_exceptions=False), base_url="http://proxy") as client:
+        response = await client.get(f"/{path}")
+
+    assert response.status_code == 502
+    assert "Upstream" in response.text
+    assert_lock_available(proxy_env)
+
+
+@pytest.mark.asyncio
+async def test_proxy_health_stays_up_with_backend_down(proxy_env):
+    await proxy_module.client.aclose()
+    proxy_module.client = httpx.AsyncClient(transport=MockTransport(backend_down_handler), timeout=None)
+
+    async with httpx.AsyncClient(transport=ASGITransport(app=proxy_module.app, raise_app_exceptions=False), base_url="http://proxy") as client:
+        response = await client.get("/_proxy/health")
+
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_non_streaming_gpu_request_with_backend_down_returns_502_and_releases_lock(proxy_env):
+    await proxy_module.client.aclose()
+    proxy_module.client = httpx.AsyncClient(transport=MockTransport(backend_down_handler), timeout=None)
+
+    async with httpx.AsyncClient(transport=ASGITransport(app=proxy_module.app, raise_app_exceptions=False), base_url="http://proxy") as client:
+        response = await client.post("/v1/chat/completions", json={"model": "demo"})
+
+    assert response.status_code == 502
+    assert "Upstream" in response.text
+    assert_lock_available(proxy_env)
+
+
 @pytest.mark.asyncio
 async def test_gpu_request_lock_timeout_returns_503(proxy_env, monkeypatch):
     holder = open(proxy_env, "w")

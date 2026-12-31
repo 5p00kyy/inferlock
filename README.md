@@ -43,6 +43,7 @@ Example layout:
 - vLLM switch router: `0.0.0.0:8091` (not included in this repo). Write your own router; `examples/vllm/` has lock helpers and a start-wrapper sketch for it.
 - Real vLLM backend: `127.0.0.1:8090`, started/stopped by the router you write.
 - Shared lock: `/run/inference-gpu.lock`.
+- Check the proxy with `GET /_proxy/health`; `/health` and `/v1/models` are forwarded, so they fail while the backend is down.
 
 Direct access to the private backend ports bypasses coordination. Keep those loopback-only.
 

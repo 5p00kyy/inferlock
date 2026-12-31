@@ -127,5 +127,7 @@ async def proxy(request: Request, path: str):
     try:
         r = await client.request(method, target, content=body, headers=headers)
         return Response(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
+    except Exception as e:
+        return Response(content=f"Upstream llama request failed: {e}\n", status_code=502, media_type="text/plain")
     finally:
         release_gpu_lock(lock_file)
