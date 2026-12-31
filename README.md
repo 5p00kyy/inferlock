@@ -111,6 +111,8 @@ scripts/inference-coordinator.sh prepare-vllm-unlocked
 scripts/inference-coordinator.sh status
 ```
 
+`status` prints each backend's `/health` answer, or a plain `llama backend unreachable` / `vllm backend unreachable` line when a backend cannot be reached. It prints `nvidia-smi` output only when `nvidia-smi` is installed, otherwise a plain `nvidia-smi not found` line. It exits 1 when either backend is unreachable, and exits 0 when both backends answer.
+
 If a caller already holds the lock and needs to call the coordinator recursively, set `INFERENCE_GPU_LOCK_HELD=1` before calling `prepare-llama` or `prepare-vllm`. The unlocked variants probe the lock and refuse if it is free, so setting that variable alone no longer bypasses the lock check.
 
 ## Streaming safety

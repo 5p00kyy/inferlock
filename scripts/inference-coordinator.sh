@@ -126,9 +126,25 @@ case "$ACTION" in
     stop_vllm
     ;;
   status)
-    curl -sS "$LLAMA_BACKEND/health" || true; echo
-    curl -sS "$VLLM_BACKEND/health" || true; echo
-    nvidia-smi --query-gpu=index,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits || true
+    status_failed=0
+    if health=$(curl -fsS --max-time 5 "$LLAMA_BACKEND/health" 2>/dev/null); then
+      printf '%s\n' "$health"
+    else
+      echo "llama backend unreachable: $LLAMA_BACKEND"
+      status_failed=1
+    fi
+    if health=$(curl -fsS --max-time 5 "$VLLM_BACKEND/health" 2>/dev/null); then
+      printf '%s\n' "$health"
+    else
+      echo "vllm backend unreachable: $VLLM_BACKEND"
+      status_failed=1
+    fi
+    if command -v nvidia-smi >/dev/null 2>&1; then
+      nvidia-smi --query-gpu=index,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits || true
+    else
+      echo "nvidia-smi not found"
+    fi
+    exit "$status_failed"
     ;;
   *)
     echo "usage: $0 {prepare-vllm|prepare-llama|prepare-vllm-unlocked|prepare-llama-unlocked|status}" >&2
