@@ -88,6 +88,8 @@ export VLLM_STOP_TIMEOUT=120
 
 `INFERENCE_GPU_LOCK_TIMEOUT` bounds lock waits so callers fail instead of hanging forever. `LLAMA_UNLOAD_TIMEOUT` bounds waiting for llama.cpp models to unload. `VLLM_STOP_TIMEOUT` bounds waiting for the vLLM backend to stop.
 
+`VLLM_STOP` may be left unset: the coordinator then runs `/opt/vllm/stop.sh` only if it is executable, and the vLLM health check decides whether vLLM is gone. If `VLLM_STOP` is set, it must be executable.
+
 `LLAMA_API_KEY` is also accepted, but a file is preferred. Do not hard-code secrets in scripts or units.
 
 For generic/fake adapters, `LLAMA_UNLOAD_CMD` can replace the built-in llama.cpp unload call:
