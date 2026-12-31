@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -263,6 +264,366 @@ def test_unlocked_prepare_vllm_runs_when_lock_is_held_by_another_process(tmp_pat
     assert marker.exists()
 
 
+class Fake500Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(500)
+        self.end_headers()
+        self.wfile.write(b"error")
+
+    def do_POST(self):
+        self.do_GET()
+
+    def log_message(self, format, *args):
+        pass
+
+
+def start_fake_500_server():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Fake500Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+class FakeEmptyModelsHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"data": []}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass
+
+
+def _stop_script(tmp_path, body="true"):
+    stop_script = tmp_path / "stop-vllm.sh"
+    stop_script.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
+    stop_script.chmod(0o755)
+    return stop_script
+
+
+def test_prepare_vllm_fails_when_llama_backend_answers_500(tmp_path):
+    server, thread = start_fake_500_server()
+    try:
+        env = dict(
+            os.environ,
+            INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+            LLAMA_BACKEND=f"http://127.0.0.1:{server.server_port}",
+            LLAMA_UNLOAD_TIMEOUT="1",
+        )
+        result = subprocess.run(
+            [str(SCRIPT), "prepare-vllm"],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "llama_unloaded" not in result.stdout
+
+
+def test_prepare_vllm_succeeds_when_llama_listing_is_successfully_empty(tmp_path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeEmptyModelsHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = dict(
+            os.environ,
+            INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+            LLAMA_BACKEND=f"http://127.0.0.1:{server.server_port}",
+            LLAMA_UNLOAD_TIMEOUT="2",
+        )
+        result = subprocess.run(
+            [str(SCRIPT), "prepare-vllm"],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "llama_unloaded" in result.stdout
+
+
+def test_prepare_vllm_succeeds_when_llama_is_not_running(tmp_path):
+    env = dict(
+        os.environ,
+        INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+        LLAMA_BACKEND="http://127.0.0.1:9",
+        LLAMA_UNLOAD_TIMEOUT="2",
+    )
+    result = subprocess.run(
+        [str(SCRIPT), "prepare-vllm"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "llama_unloaded" in result.stdout
+
+
+class Fake200Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        self.do_GET()
+
+    def log_message(self, format, *args):
+        pass
+
+
+class FakeMalformedModelsHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"not json"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass
+
+
+def test_prepare_llama_fails_when_vllm_health_answers_500(tmp_path):
+    server, thread = start_fake_500_server()
+    try:
+        env = dict(
+            os.environ,
+            INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+            VLLM_BACKEND=f"http://127.0.0.1:{server.server_port}",
+            VLLM_STOP=str(_stop_script(tmp_path)),
+            VLLM_STOP_TIMEOUT="1",
+        )
+        result = subprocess.run(
+            [str(SCRIPT), "prepare-llama"],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "vllm_stopped" not in result.stdout
+
+
+def test_prepare_llama_fails_when_vllm_health_answers_200(tmp_path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Fake200Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = dict(
+            os.environ,
+            INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+            VLLM_BACKEND=f"http://127.0.0.1:{server.server_port}",
+            VLLM_STOP=str(_stop_script(tmp_path)),
+            VLLM_STOP_TIMEOUT="1",
+        )
+        result = subprocess.run(
+            [str(SCRIPT), "prepare-llama"],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "vllm_stopped" not in result.stdout
+
+
+def test_prepare_vllm_fails_when_llama_listing_is_malformed(tmp_path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeMalformedModelsHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = dict(
+            os.environ,
+            INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+            LLAMA_BACKEND=f"http://127.0.0.1:{server.server_port}",
+            LLAMA_UNLOAD_TIMEOUT="1",
+        )
+        result = subprocess.run(
+            [str(SCRIPT), "prepare-vllm"],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "llama_unloaded" not in result.stdout
+
+
+def test_prepare_llama_succeeds_when_vllm_connection_is_refused(tmp_path):
+    env = dict(
+        os.environ,
+        INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+        VLLM_BACKEND="http://127.0.0.1:9",
+        VLLM_STOP=str(_stop_script(tmp_path)),
+        VLLM_STOP_TIMEOUT="2",
+    )
+    result = subprocess.run(
+        [str(SCRIPT), "prepare-llama"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "vllm_stopped" in result.stdout
+
+
+class FakeCloseWithoutReplyHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        # Read the request (BaseHTTPRequestHandler parses the headers before
+        # this runs) and then close without writing any reply.
+        self.connection.shutdown(socket.SHUT_RDWR)
+        self.connection.close()
+
+    def log_message(self, format, *args):
+        pass
+
+
+def test_prepare_llama_fails_when_vllm_closes_without_reply(tmp_path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeCloseWithoutReplyHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = dict(
+            os.environ,
+            INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+            VLLM_BACKEND=f"http://127.0.0.1:{server.server_port}",
+            VLLM_STOP=str(_stop_script(tmp_path)),
+            VLLM_STOP_TIMEOUT="1",
+        )
+        result = subprocess.run(
+            [str(SCRIPT), "prepare-llama"],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "vllm_stopped" not in result.stdout
+
+
+def test_prepare_llama_succeeds_when_vllm_stop_unset_and_connection_refused(tmp_path):
+    env = dict(os.environ)
+    env.pop("VLLM_STOP", None)
+    env.update(
+        INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+        VLLM_BACKEND="http://127.0.0.1:9",
+        VLLM_STOP_TIMEOUT="2",
+    )
+    result = subprocess.run(
+        [str(SCRIPT), "prepare-llama"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "vllm_stopped" in result.stdout
+
+
+def test_prepare_llama_fails_when_vllm_stop_unset_and_vllm_still_up(tmp_path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Fake200Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = dict(os.environ)
+        env.pop("VLLM_STOP", None)
+        env.update(
+            INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+            VLLM_BACKEND=f"http://127.0.0.1:{server.server_port}",
+            VLLM_STOP_TIMEOUT="1",
+        )
+        result = subprocess.run(
+            [str(SCRIPT), "prepare-llama"],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "vllm_stopped" not in result.stdout
+
+
+def test_prepare_llama_fails_when_vllm_stop_is_not_executable(tmp_path):
+    stop_script = tmp_path / "stop-vllm.sh"
+    stop_script.write_text("#!/usr/bin/env bash\ntrue\n", encoding="utf-8")
+    env = dict(
+        os.environ,
+        INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+        VLLM_BACKEND="http://127.0.0.1:9",
+        VLLM_STOP=str(stop_script),
+        VLLM_STOP_TIMEOUT="2",
+    )
+    result = subprocess.run(
+        [str(SCRIPT), "prepare-llama"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "vllm_stopped" not in result.stdout
+    assert "VLLM_STOP" in result.stderr
+
+
 def test_prepare_llama_reports_vllm_stop_script_failure_immediately(tmp_path):
     stop_script = tmp_path / "stop-vllm.sh"
     stop_script.write_text("#!/usr/bin/env bash\nexit 7\n", encoding="utf-8")
@@ -287,3 +648,93 @@ def test_prepare_llama_reports_vllm_stop_script_failure_immediately(tmp_path):
 
     assert result.returncode == 7
     assert elapsed < 2
+
+
+class FakeBadModelsHandler(BaseHTTPRequestHandler):
+    payload = {"data": ["oops"]}
+
+    def do_GET(self):
+        body = json.dumps(self.payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass
+
+
+def _run_bad_listing(tmp_path, payload):
+    handler = type("BadListingHandler", (FakeBadModelsHandler,), {"payload": payload})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = dict(
+            os.environ,
+            INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+            LLAMA_BACKEND=f"http://127.0.0.1:{server.server_port}",
+            LLAMA_UNLOAD_TIMEOUT="1",
+        )
+        return subprocess.run(
+            [str(SCRIPT), "prepare-vllm"],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_prepare_vllm_fails_when_listing_entry_is_not_an_object(tmp_path):
+    result = _run_bad_listing(tmp_path, {"data": ["oops"]})
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "llama_unloaded" not in result.stdout
+
+
+def test_prepare_vllm_fails_when_listing_entry_status_is_not_an_object(tmp_path):
+    result = _run_bad_listing(tmp_path, {"data": [{"id": "demo", "status": "loaded"}]})
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "llama_unloaded" not in result.stdout
+
+
+def test_prepare_vllm_fails_when_listing_has_no_data_key(tmp_path):
+    for payload in ({}, {"object": "list"}):
+        result = _run_bad_listing(tmp_path, payload)
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "llama_unloaded" not in result.stdout
+
+
+def test_prepare_vllm_fails_when_listing_data_is_not_a_list(tmp_path):
+    result = _run_bad_listing(tmp_path, {"data": "oops"})
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "llama_unloaded" not in result.stdout
+
+
+def test_prepare_vllm_fails_when_listing_entry_has_no_status(tmp_path):
+    result = _run_bad_listing(tmp_path, {"data": [{"id": "demo"}]})
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "llama_unloaded" not in result.stdout
+
+
+def test_prepare_vllm_fails_when_listing_entry_status_has_no_value(tmp_path):
+    for status in ({}, {"value": None}, {"value": 1}):
+        result = _run_bad_listing(
+            tmp_path, {"data": [{"id": "demo", "status": status}]}
+        )
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "llama_unloaded" not in result.stdout
+
+
+def test_prepare_vllm_fails_when_good_and_bad_entries_are_mixed(tmp_path):
+    good = {"id": "demo", "status": {"value": "unloaded"}}
+    bad = {"id": "other"}
+    for payload in ({"data": [good, bad]}, {"data": [bad, good]}):
+        result = _run_bad_listing(tmp_path, payload)
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "llama_unloaded" not in result.stdout

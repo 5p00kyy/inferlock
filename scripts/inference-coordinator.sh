@@ -5,6 +5,10 @@ ACTION="${1:-}"
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 LLAMA_BACKEND="${LLAMA_BACKEND:-http://127.0.0.1:8082}"
 VLLM_BACKEND="${VLLM_BACKEND:-http://127.0.0.1:8090}"
+if [[ -z "${VLLM_STOP_SET:-}" ]]; then
+  VLLM_STOP_SET=0
+  if [[ -v VLLM_STOP ]]; then VLLM_STOP_SET=1; fi
+fi
 VLLM_STOP="${VLLM_STOP:-/opt/vllm/stop.sh}"
 INFERENCE_GPU_LOCK="${INFERENCE_GPU_LOCK:-/run/inference-gpu.lock}"
 INFERENCE_GPU_LOCK_TIMEOUT="${INFERENCE_GPU_LOCK_TIMEOUT:-300}"
@@ -17,7 +21,7 @@ if [[ -n "${LLAMA_API_KEY_FILE:-}" && -r "${LLAMA_API_KEY_FILE}" ]]; then
 else
   LLAMA_API_KEY="${LLAMA_API_KEY:-}"
 fi
-export LLAMA_BACKEND VLLM_BACKEND VLLM_STOP INFERENCE_GPU_LOCK INFERENCE_GPU_LOCK_TIMEOUT LLAMA_UNLOAD_CMD LLAMA_API_KEY LLAMA_UNLOAD_TIMEOUT VLLM_STOP_TIMEOUT
+export LLAMA_BACKEND VLLM_BACKEND VLLM_STOP VLLM_STOP_SET INFERENCE_GPU_LOCK INFERENCE_GPU_LOCK_TIMEOUT LLAMA_UNLOAD_CMD LLAMA_API_KEY LLAMA_UNLOAD_TIMEOUT VLLM_STOP_TIMEOUT
 
 with_gpu_lock() {
   local unlocked_action="$1"
@@ -63,12 +67,24 @@ def req(path, data=None, timeout=10):
 def loaded_models():
     try:
         with req('/v1/models', timeout=10) as r:
-            data = json.load(r).get('data', [])
+            payload = json.load(r)
+        data = payload.get('data') if isinstance(payload, dict) else None
+        if not isinstance(data, list):
+            return None
+    except urllib.error.URLError as e:
+        # Nobody listens on the port: llama.cpp is not running, so it holds no GPU memory.
+        return [] if isinstance(e.reason, ConnectionRefusedError) else None
     except Exception:
-        return []
-    return [m.get('id') for m in data if (m.get('status') or {}).get('value') not in (None, 'unloaded')]
+        return None
+    for m in data:
+        if not isinstance(m, dict):
+            return None
+        status = m.get('status')
+        if not isinstance(status, dict) or not isinstance(status.get('value'), str):
+            return None
+    return [m.get('id') for m in data if m['status']['value'] != 'unloaded']
 
-for model in [m for m in loaded_models() if m]:
+for model in [m for m in (loaded_models() or []) if m]:
     try:
         with req('/models/unload', {'model': model}, timeout=30) as r:
             r.read()
@@ -80,7 +96,8 @@ for model in [m for m in loaded_models() if m]:
 
 deadline = time.time() + timeout
 while time.time() < deadline:
-    if not loaded_models():
+    loaded = loaded_models()
+    if loaded is not None and not loaded:
         print('llama_unloaded')
         break
     time.sleep(2)
@@ -90,20 +107,44 @@ PY
 }
 
 stop_vllm() {
-  if [[ -x "$VLLM_STOP" ]]; then
+  if [[ "$VLLM_STOP_SET" == "1" ]]; then
+    if [[ -n "$VLLM_STOP" && ! -x "$VLLM_STOP" ]]; then
+      echo "refusing $ACTION: VLLM_STOP $VLLM_STOP is not executable" >&2
+      exit 1
+    fi
+    if [[ -n "$VLLM_STOP" ]]; then
+      "$VLLM_STOP" >/dev/null 2>&1
+    fi
+  elif [[ -x "$VLLM_STOP" ]]; then
+    # Unset: a missing or unusable default script is skipped; the health
+    # check below decides whether vLLM is actually gone.
     "$VLLM_STOP" >/dev/null 2>&1
   fi
   python3 - <<'PY'
-import os, time, urllib.request
+import http.client, os, time, urllib.request, urllib.error
 base = os.environ.get('VLLM_BACKEND', 'http://127.0.0.1:8090')
 timeout = float(os.environ.get('VLLM_STOP_TIMEOUT', '120'))
 deadline = time.time() + timeout
 while time.time() < deadline:
     try:
         urllib.request.urlopen(base + '/health', timeout=2).read()
-    except Exception:
+    except urllib.error.HTTPError:
+        pass
+    except urllib.error.URLError as e:
+        # A clean close with no reply (RemoteDisconnected, a subclass of
+        # ConnectionResetError) is not proof vLLM is gone: keep polling.
+        if isinstance(getattr(e, 'reason', None), http.client.RemoteDisconnected):
+            pass
+        elif isinstance(getattr(e, 'reason', None), (ConnectionRefusedError, ConnectionResetError)):
+            print('vllm_stopped')
+            break
+    except http.client.RemoteDisconnected:
+        pass
+    except (ConnectionRefusedError, ConnectionResetError):
         print('vllm_stopped')
         break
+    except Exception:
+        pass
     time.sleep(1)
 else:
     raise SystemExit('timed out waiting for vLLM backend to stop')
