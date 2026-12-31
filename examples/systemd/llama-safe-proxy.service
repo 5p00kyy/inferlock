@@ -1,7 +1,7 @@
 [Unit]
 Description=GPU-safe proxy for llama.cpp public endpoint
-After=network.target llama-server.service
-Wants=llama-server.service
+After=network.target llama-server-loopback.service
+Wants=llama-server-loopback.service
 
 [Service]
 Type=simple
@@ -11,7 +11,7 @@ Environment=INFERENCE_GPU_LOCK=/run/inference-gpu.lock
 Environment=INFERENCE_GPU_LOCK_TIMEOUT=300
 Environment=INFERENCE_GPU_LOCK_RETRY_SECONDS=0.1
 Environment=INFERENCE_COORDINATOR=/opt/inferlock/scripts/inference-coordinator.sh
-ExecStart=/usr/bin/python3 -m uvicorn proxies.llama-safe-proxy:app --host 0.0.0.0 --port 8080
+ExecStart=/opt/inferlock/.venv/bin/python -m uvicorn proxies.llama-safe-proxy:app --host 0.0.0.0 --port 8080
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65535
