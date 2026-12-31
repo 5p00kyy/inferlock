@@ -57,7 +57,19 @@ python3 -m venv .venv
 python3 -m pip install -r requirements.txt
 ```
 
-For a system install, copy or clone the repo to `/opt/inferlock`, then adapt the example systemd units in `examples/systemd/`. Keep real inference backends loopback-only and expose only coordinated proxy/router ports.
+For a system install, copy or clone the repo to `/opt/inferlock`, then create the virtual environment at `/opt/inferlock/.venv`, and adapt the example systemd units in `examples/systemd/`. Keep real inference backends loopback-only and expose only coordinated proxy/router ports.
+
+## Run the proxy
+
+```bash
+. .venv/bin/activate
+export LLAMA_PROXY_BACKEND=http://127.0.0.1:8082
+export INFERENCE_GPU_LOCK=/run/inference-gpu.lock
+export INFERENCE_COORDINATOR=scripts/inference-coordinator.sh
+python3 -m uvicorn proxies.llama-safe-proxy:app --host 0.0.0.0 --port 8080
+```
+
+The default lock path needs root. As a normal user, set `INFERENCE_GPU_LOCK` to a file you can write, and use the same path for everything that shares the GPU.
 
 ## Required environment
 
@@ -124,6 +136,7 @@ Only the llama.cpp proxy example follows that rule today. The vLLM snippet shows
 ## Testing
 
 ```bash
+. .venv/bin/activate
 python3 -m pip install -r requirements-dev.txt
 python3 -m pytest
 bash -n scripts/inference-coordinator.sh examples/vllm/start-wrapper-snippet.sh
