@@ -89,6 +89,7 @@ export VLLM_STOP_TIMEOUT=120
 `INFERENCE_GPU_LOCK_TIMEOUT` bounds lock waits so callers fail instead of hanging forever. `LLAMA_UNLOAD_TIMEOUT` bounds waiting for llama.cpp models to unload. `VLLM_STOP_TIMEOUT` bounds waiting for the vLLM backend to stop.
 
 `VLLM_STOP` may be left unset: the coordinator then runs `/opt/vllm/stop.sh` only if it is executable, and the vLLM health check decides whether vLLM is gone. If `VLLM_STOP` is set, it must be executable.
+`LLAMA_UNLOAD_TIMEOUT` and `VLLM_STOP_TIMEOUT` bound the unload and stop commands the coordinator runs under the lock; a command that overruns its bound fails the handoff instead of holding the lock. `LLAMA_PROXY_UPSTREAM_CONNECT_TIMEOUT` (10 seconds) bounds connecting to the llama proxy's upstream. `LLAMA_PROXY_UPSTREAM_TIMEOUT` (1800 seconds) is the read limit for upstream responses, so set it longer than the longest answer: a non-streaming request gets no byte until the whole answer is written. A dead backend fails the request with 502 and frees the lock.
 
 `LLAMA_API_KEY` is also accepted, but a file is preferred. Do not hard-code secrets in scripts or units.
 
@@ -105,6 +106,8 @@ For the proxy and vLLM helpers only:
 ```bash
 export INFERENCE_GPU_LOCK_RETRY_SECONDS=0.1
 export LLAMA_PROXY_BACKEND=http://127.0.0.1:8082
+export LLAMA_PROXY_UPSTREAM_TIMEOUT=1800
+export LLAMA_PROXY_UPSTREAM_CONNECT_TIMEOUT=10
 export PREPARE_LLAMA_TIMEOUT=180
 export INFERENCE_COORDINATOR=/opt/inferlock/scripts/inference-coordinator.sh
 ```
