@@ -49,9 +49,8 @@ require_gpu_lock_held() {
 # its own fd, so the lock stays held until this process exits.
 close_inherited_fds() {
   local fd
-  for path in /proc/$$/fd/[0-9]*; do
-    [[ -e $path ]] || continue
-    fd=${path##*/}
+  # shellcheck disable=SC2012  # fd numbers are the only names that matter here
+  for fd in $(ls -1 "/proc/$$/fd" 2>/dev/null | sort -n); do
     if (( fd > 2 )); then
       eval "exec ${fd}>&-" 2>/dev/null || true
     fi
