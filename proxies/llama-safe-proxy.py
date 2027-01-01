@@ -22,9 +22,27 @@ COORDINATOR = os.environ.get("INFERENCE_COORDINATOR", "/opt/inferlock/scripts/in
 PREPARE_TIMEOUT = float(os.environ.get("PREPARE_LLAMA_TIMEOUT", "180"))
 LOCK_TIMEOUT = float(os.environ.get("INFERENCE_GPU_LOCK_TIMEOUT", "300"))
 LOCK_RETRY_SECONDS = float(os.environ.get("INFERENCE_GPU_LOCK_RETRY_SECONDS", "0.1"))
+UPSTREAM_TIMEOUT = float(os.environ.get("LLAMA_PROXY_UPSTREAM_TIMEOUT", "1800"))
+UPSTREAM_CONNECT_TIMEOUT = float(os.environ.get("LLAMA_PROXY_UPSTREAM_CONNECT_TIMEOUT", "10"))
 
 app = FastAPI(title="llama.cpp GPU-safe proxy")
-client = httpx.AsyncClient(timeout=None)
+
+
+def upstream_timeout():
+    return httpx.Timeout(
+        UPSTREAM_TIMEOUT,
+        connect=UPSTREAM_CONNECT_TIMEOUT,
+        read=UPSTREAM_TIMEOUT,
+        write=UPSTREAM_TIMEOUT,
+        pool=UPSTREAM_TIMEOUT,
+    )
+
+
+client = httpx.AsyncClient(timeout=upstream_timeout())
+
+
+def error_detail(e: Exception) -> str:
+    return str(e) or type(e).__name__
 
 SAFE_READS = {
     ("GET", "health"),
@@ -110,7 +128,7 @@ async def proxy(request: Request, path: str):
             upstream = await client.send(upstream_req, stream=True)
         except Exception as e:
             release_gpu_lock(lock_file)
-            return Response(content=f"Upstream llama stream failed: {e}\n", status_code=502, media_type="text/plain")
+            return Response(content=f"Upstream llama stream failed: {error_detail(e)}\n", status_code=502, media_type="text/plain")
 
         async def gen():
             nonlocal lock_file, upstream
@@ -128,6 +146,6 @@ async def proxy(request: Request, path: str):
         r = await client.request(method, target, content=body, headers=headers)
         return Response(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
     except Exception as e:
-        return Response(content=f"Upstream llama request failed: {e}\n", status_code=502, media_type="text/plain")
+        return Response(content=f"Upstream llama request failed: {error_detail(e)}\n", status_code=502, media_type="text/plain")
     finally:
         release_gpu_lock(lock_file)

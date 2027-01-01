@@ -622,6 +622,152 @@ def test_prepare_llama_fails_when_vllm_stop_is_not_executable(tmp_path):
     assert result.returncode != 0, result.stdout + result.stderr
     assert "vllm_stopped" not in result.stdout
     assert "VLLM_STOP" in result.stderr
+def test_sleeping_llama_unload_command_times_out(tmp_path):
+    env = dict(
+        os.environ,
+        INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+        LLAMA_UNLOAD_CMD="sleep 30",
+        LLAMA_UNLOAD_TIMEOUT="1",
+    )
+
+    start = time.monotonic()
+    result = subprocess.run(
+        [str(SCRIPT), "prepare-vllm"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=3,
+    )
+    elapsed = time.monotonic() - start
+
+    assert result.returncode != 0
+    assert elapsed < 3
+
+
+def test_sleeping_vllm_stop_script_times_out(tmp_path):
+    stop_script = tmp_path / "stop-vllm.sh"
+    stop_script.write_text("#!/usr/bin/env bash\nsleep 30\n", encoding="utf-8")
+    stop_script.chmod(0o755)
+    env = dict(
+        os.environ,
+        INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+        VLLM_STOP=str(stop_script),
+        VLLM_BACKEND="http://127.0.0.1:9",
+        VLLM_STOP_TIMEOUT="1",
+    )
+
+    start = time.monotonic()
+    result = subprocess.run(
+        [str(SCRIPT), "prepare-llama"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=3,
+    )
+    elapsed = time.monotonic() - start
+
+    assert result.returncode != 0
+    assert elapsed < 3
+
+
+def test_sleeping_vllm_stop_script_times_out_when_stop_unset_path(tmp_path):
+    # Exercise the elif branch: VLLM_STOP_SET=0 makes the coordinator treat
+    # the script as the unset default, so it must still be bounded.
+    stop_script = tmp_path / "stop-vllm.sh"
+    stop_script.write_text("#!/usr/bin/env bash\nsleep 30\n", encoding="utf-8")
+    stop_script.chmod(0o755)
+    env = dict(
+        os.environ,
+        INFERENCE_GPU_LOCK=str(tmp_path / "gpu.lock"),
+        VLLM_STOP=str(stop_script),
+        VLLM_STOP_SET="0",
+        VLLM_BACKEND="http://127.0.0.1:9",
+        VLLM_STOP_TIMEOUT="1",
+    )
+
+    start = time.monotonic()
+    result = subprocess.run(
+        [str(SCRIPT), "prepare-llama"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=3,
+    )
+    elapsed = time.monotonic() - start
+
+    assert result.returncode != 0
+    assert elapsed < 3
+
+
+def _assert_lock_free(lock_path):
+    holder = open(lock_path, "w")
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        holder.close()
+        return False
+    fcntl.flock(holder, fcntl.LOCK_UN)
+    holder.close()
+    return True
+
+
+def test_term_ignoring_llama_unload_command_times_out_and_frees_lock(tmp_path):
+    lock_path = tmp_path / "gpu.lock"
+    env = dict(
+        os.environ,
+        INFERENCE_GPU_LOCK=str(lock_path),
+        LLAMA_UNLOAD_CMD="trap '' TERM; sleep 30",
+        LLAMA_UNLOAD_TIMEOUT="1",
+    )
+
+    start = time.monotonic()
+    result = subprocess.run(
+        [str(SCRIPT), "prepare-vllm"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=3,
+    )
+    elapsed = time.monotonic() - start
+
+    assert result.returncode != 0
+    assert elapsed < 3
+    assert _assert_lock_free(lock_path)
+
+
+def test_term_ignoring_vllm_stop_script_times_out_and_frees_lock(tmp_path):
+    stop_script = tmp_path / "stop-vllm.sh"
+    stop_script.write_text(
+        "#!/usr/bin/env bash\ntrap '' TERM\nsleep 30\n", encoding="utf-8"
+    )
+    stop_script.chmod(0o755)
+    lock_path = tmp_path / "gpu.lock"
+    env = dict(
+        os.environ,
+        INFERENCE_GPU_LOCK=str(lock_path),
+        VLLM_STOP=str(stop_script),
+        VLLM_BACKEND="http://127.0.0.1:9",
+        VLLM_STOP_TIMEOUT="1",
+    )
+
+    start = time.monotonic()
+    result = subprocess.run(
+        [str(SCRIPT), "prepare-llama"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=3,
+    )
+    elapsed = time.monotonic() - start
+
+    assert result.returncode != 0
+    assert elapsed < 3
+    assert _assert_lock_free(lock_path)
 
 
 def test_prepare_llama_reports_vllm_stop_script_failure_immediately(tmp_path):
@@ -738,3 +884,94 @@ def test_prepare_vllm_fails_when_good_and_bad_entries_are_mixed(tmp_path):
         result = _run_bad_listing(tmp_path, payload)
         assert result.returncode != 0, result.stdout + result.stderr
         assert "llama_unloaded" not in result.stdout
+
+
+_WAITING_CHILD = (
+    'python3 -c "import signal,time; '
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)\" & wait"
+)
+
+
+def test_unload_command_waiting_on_term_ignoring_child_frees_lock(tmp_path):
+    lock_path = tmp_path / "gpu.lock"
+    env = dict(
+        os.environ,
+        INFERENCE_GPU_LOCK=str(lock_path),
+        LLAMA_UNLOAD_CMD=_WAITING_CHILD,
+        LLAMA_UNLOAD_TIMEOUT="1",
+    )
+
+    start = time.monotonic()
+    result = subprocess.run(
+        [str(SCRIPT), "prepare-vllm"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=3,
+    )
+    elapsed = time.monotonic() - start
+
+    assert result.returncode != 0
+    assert elapsed < 3
+    assert _assert_lock_free(lock_path)
+
+
+def test_vllm_stop_script_waiting_on_term_ignoring_child_frees_lock(tmp_path):
+    stop_script = tmp_path / "stop-vllm.sh"
+    stop_script.write_text(f"#!/usr/bin/env bash\n{_WAITING_CHILD}\n", encoding="utf-8")
+    stop_script.chmod(0o755)
+    lock_path = tmp_path / "gpu.lock"
+    env = dict(
+        os.environ,
+        INFERENCE_GPU_LOCK=str(lock_path),
+        VLLM_STOP=str(stop_script),
+        VLLM_BACKEND="http://127.0.0.1:9",
+        VLLM_STOP_TIMEOUT="1",
+    )
+
+    start = time.monotonic()
+    result = subprocess.run(
+        [str(SCRIPT), "prepare-llama"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=3,
+    )
+    elapsed = time.monotonic() - start
+
+    assert result.returncode != 0
+    assert elapsed < 3
+    assert _assert_lock_free(lock_path)
+
+
+def test_detached_unload_child_does_not_hold_lock(tmp_path):
+    lock_path = tmp_path / "gpu.lock"
+    env = dict(
+        os.environ,
+        INFERENCE_GPU_LOCK=str(lock_path),
+        LLAMA_UNLOAD_CMD="sleep 30 >/dev/null 2>&1 &",
+        LLAMA_UNLOAD_TIMEOUT="1",
+    )
+
+    result = subprocess.run(
+        [str(SCRIPT), "prepare-vllm"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=3,
+    )
+    time.sleep(0.3)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _assert_lock_free(lock_path)
+
+
+def test_stop_vllm_has_no_blank_line_after_opening_and_bounds_both_stop_calls():
+    lines = SCRIPT.read_text(encoding="utf-8").splitlines()
+    opening = lines.index("stop_vllm() {")
+    assert lines[opening + 1].strip() != ""
+    body = "\n".join(lines[opening:])
+    assert body.count('run_bounded "$VLLM_STOP_TIMEOUT" "$VLLM_STOP"') == 2

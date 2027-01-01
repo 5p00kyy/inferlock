@@ -2,6 +2,9 @@ import asyncio
 import fcntl
 import importlib
 import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
@@ -135,6 +138,50 @@ async def test_forwarded_read_with_backend_down_returns_502(proxy_env, path):
 
     assert response.status_code == 502
     assert "Upstream" in response.text
+class HangingBackend(BaseHTTPRequestHandler):
+    def do_POST(self):
+        time.sleep(30)
+        try:
+            self.send_response(200)
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, format, *args):
+        pass
+
+
+def start_hanging_backend():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), HangingBackend)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def use_hanging_backend(monkeypatch, proxy_env):
+    server, thread = start_hanging_backend()
+    monkeypatch.setattr(proxy_module, "BACKEND", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setattr(proxy_module, "UPSTREAM_TIMEOUT", 0.2)
+    monkeypatch.setattr(proxy_module, "UPSTREAM_CONNECT_TIMEOUT", 0.2)
+    proxy_module.client = httpx.AsyncClient(timeout=proxy_module.upstream_timeout())
+    return server, thread
+
+
+@pytest.mark.asyncio
+async def test_hanging_upstream_returns_502_and_frees_lock(proxy_env, monkeypatch):
+    server, thread = use_hanging_backend(monkeypatch, proxy_env)
+    try:
+        start = time.monotonic()
+        async with httpx.AsyncClient(transport=ASGITransport(app=proxy_module.app), base_url="http://proxy") as client:
+            response = await client.post("/v1/chat/completions", json={"model": "demo"})
+        elapsed = time.monotonic() - start
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert response.status_code == 502
+    assert elapsed < 3
     assert_lock_available(proxy_env)
 
 
@@ -159,6 +206,23 @@ async def test_non_streaming_gpu_request_with_backend_down_returns_502_and_relea
 
     assert response.status_code == 502
     assert "Upstream" in response.text
+
+
+@pytest.mark.asyncio
+async def test_hanging_stream_returns_502_and_frees_lock(proxy_env, monkeypatch):
+    server, thread = use_hanging_backend(monkeypatch, proxy_env)
+    try:
+        start = time.monotonic()
+        async with httpx.AsyncClient(transport=ASGITransport(app=proxy_module.app), base_url="http://proxy") as client:
+            response = await client.post("/v1/chat/completions", json={"model": "demo", "stream": True})
+        elapsed = time.monotonic() - start
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert response.status_code == 502
+    assert elapsed < 3
     assert_lock_available(proxy_env)
 
 
@@ -178,4 +242,100 @@ async def test_gpu_request_lock_timeout_returns_503(proxy_env, monkeypatch):
 
     assert response.status_code == 503
     assert "timed out waiting for GPU lock" in response.text
+    assert_lock_available(proxy_env)
+
+
+class SlowAnswerBackend(BaseHTTPRequestHandler):
+    def do_POST(self):
+        time.sleep(2)
+        try:
+            body = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, format, *args):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_slow_answer_longer_than_connect_limit_still_comes_through(proxy_env, monkeypatch):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SlowAnswerBackend)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setattr(proxy_module, "BACKEND", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setattr(proxy_module, "UPSTREAM_CONNECT_TIMEOUT", 0.5)
+    monkeypatch.setattr(proxy_module, "UPSTREAM_TIMEOUT", 10)
+    proxy_module.client = httpx.AsyncClient(timeout=proxy_module.upstream_timeout())
+    try:
+        async with httpx.AsyncClient(transport=ASGITransport(app=proxy_module.app), base_url="http://proxy") as client:
+            response = await client.post("/v1/chat/completions", json={"model": "demo"})
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert_lock_available(proxy_env)
+
+
+def test_default_upstream_timeouts_are_connect_10_and_read_1800(monkeypatch):
+    monkeypatch.delenv("LLAMA_PROXY_UPSTREAM_TIMEOUT", raising=False)
+    monkeypatch.delenv("LLAMA_PROXY_UPSTREAM_CONNECT_TIMEOUT", raising=False)
+    importlib.reload(proxy_module)
+    try:
+        assert proxy_module.UPSTREAM_CONNECT_TIMEOUT == 10
+        assert proxy_module.UPSTREAM_TIMEOUT == 1800
+        timeout = proxy_module.upstream_timeout()
+        assert timeout.connect == 10
+        assert timeout.read == 1800
+    finally:
+        importlib.reload(proxy_module)
+
+
+def read_timeout_handler(request):
+    raise httpx.ReadTimeout("", request=request)
+
+
+@pytest.mark.asyncio
+async def test_read_timeout_with_empty_str_returns_502_naming_the_exception(proxy_env):
+    await proxy_module.client.aclose()
+    proxy_module.client = httpx.AsyncClient(transport=MockTransport(read_timeout_handler), timeout=None)
+
+    async with httpx.AsyncClient(transport=ASGITransport(app=proxy_module.app, raise_app_exceptions=False), base_url="http://proxy") as client:
+        response = await client.post("/v1/chat/completions", json={"model": "demo"})
+
+    assert response.status_code == 502
+    assert "ReadTimeout" in response.text
+    assert_lock_available(proxy_env)
+
+
+@pytest.mark.asyncio
+async def test_streaming_read_timeout_with_empty_str_returns_502_naming_the_exception(proxy_env):
+    await proxy_module.client.aclose()
+    proxy_module.client = httpx.AsyncClient(transport=MockTransport(read_timeout_handler), timeout=None)
+
+    async with httpx.AsyncClient(transport=ASGITransport(app=proxy_module.app, raise_app_exceptions=False), base_url="http://proxy") as client:
+        response = await client.post("/v1/chat/completions", json={"model": "demo", "stream": True})
+
+    assert response.status_code == 502
+    assert "ReadTimeout" in response.text
+    assert_lock_available(proxy_env)
+
+
+@pytest.mark.asyncio
+async def test_upstream_error_with_message_still_shows_the_message(proxy_env):
+    await proxy_module.client.aclose()
+    proxy_module.client = httpx.AsyncClient(transport=MockTransport(backend_down_handler), timeout=None)
+
+    async with httpx.AsyncClient(transport=ASGITransport(app=proxy_module.app, raise_app_exceptions=False), base_url="http://proxy") as client:
+        response = await client.post("/v1/chat/completions", json={"model": "demo"})
+
+    assert response.status_code == 502
+    assert "connection refused" in response.text
     assert_lock_available(proxy_env)

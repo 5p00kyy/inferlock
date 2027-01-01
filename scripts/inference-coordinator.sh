@@ -43,9 +43,77 @@ require_gpu_lock_held() {
   fi
 }
 
+# The flock parent passes its lock fd to this process. Close our copy
+# (and any other inherited fd) before spawning anything, so a child that
+# outlives us cannot keep the GPU lock. The flock parent still holds
+# its own fd, so the lock stays held until this process exits.
+close_inherited_fds() {
+  local fd
+  for fd in $(ls -1 "/proc/$$/fd" 2>/dev/null | sort -n); do
+    if (( fd > 2 )); then
+      eval "exec ${fd}>&-" 2>/dev/null || true
+    fi
+  done
+}
+
+_process_alive() {
+  local state
+  [[ -r "/proc/$1/stat" ]] || return 1
+  state=$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null) || return 1
+  [[ -n "$state" && "$state" != "Z" ]]
+}
+
+# Run a command in its own process group, bounded by $1 seconds. On
+# overrun, TERM the whole group, then KILL the whole group one second
+# later, so a helper the command waits on cannot outlive the bound.
+# Returns 124 if TERM ended it, 137 if KILL was needed, else the
+# command's own status.
+run_bounded() {
+  local bound="$1"
+  shift
+  setsid "$@" &
+  local pid=$!
+  local deadline_ns grace_ns now_ns
+  deadline_ns=$(( $(date +%s%N) + $(awk -v b="$bound" 'BEGIN {printf "%d", b * 1000000000}') ))
+  while _process_alive "$pid"; do
+    now_ns=$(date +%s%N)
+    (( now_ns >= deadline_ns )) && break
+    sleep 0.05
+  done
+  if _process_alive "$pid"; then
+    kill -TERM -- "-$pid" 2>/dev/null || true
+    grace_ns=$(( $(date +%s%N) + 1000000000 ))
+    while _process_alive "$pid"; do
+      now_ns=$(date +%s%N)
+      (( now_ns >= grace_ns )) && break
+      sleep 0.05
+    done
+    if _process_alive "$pid"; then
+      kill -KILL -- "-$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      return 137
+    fi
+    wait "$pid" 2>/dev/null || true
+    # The leader is gone, but a helper it spawned may still be in the
+    # group (and ignoring TERM). Sweep the group for the rest of the
+    # grace period, then KILL it.
+    while kill -0 -- "-$pid" 2>/dev/null; do
+      now_ns=$(date +%s%N)
+      (( now_ns >= grace_ns )) && break
+      sleep 0.05
+    done
+    if kill -0 -- "-$pid" 2>/dev/null; then
+      kill -KILL -- "-$pid" 2>/dev/null || true
+      return 137
+    fi
+    return 124
+  fi
+  wait "$pid"
+}
+
 unload_llama() {
   if [[ -n "$LLAMA_UNLOAD_CMD" ]]; then
-    bash -c "$LLAMA_UNLOAD_CMD"
+    run_bounded "$LLAMA_UNLOAD_TIMEOUT" bash -c "$LLAMA_UNLOAD_CMD"
     return
   fi
 
@@ -113,12 +181,12 @@ stop_vllm() {
       exit 1
     fi
     if [[ -n "$VLLM_STOP" ]]; then
-      "$VLLM_STOP" >/dev/null 2>&1
+      run_bounded "$VLLM_STOP_TIMEOUT" "$VLLM_STOP" >/dev/null 2>&1
     fi
   elif [[ -x "$VLLM_STOP" ]]; then
     # Unset: a missing or unusable default script is skipped; the health
     # check below decides whether vLLM is actually gone.
-    "$VLLM_STOP" >/dev/null 2>&1
+    run_bounded "$VLLM_STOP_TIMEOUT" "$VLLM_STOP" >/dev/null 2>&1
   fi
   python3 - <<'PY'
 import http.client, os, time, urllib.request, urllib.error
@@ -160,10 +228,12 @@ case "$ACTION" in
     ;;
   prepare-vllm-unlocked)
     require_gpu_lock_held
+    close_inherited_fds
     unload_llama
     ;;
   prepare-llama-unlocked)
     require_gpu_lock_held
+    close_inherited_fds
     stop_vllm
     ;;
   status)
